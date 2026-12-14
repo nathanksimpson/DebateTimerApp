@@ -1117,6 +1117,7 @@
             <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
               <button id="exportBtn" class="btn" data-lang-key="exportSettings">Export Settings</button>
               <button id="importBtn" class="btn" data-lang-key="importSettings">Import Settings</button>
+              <button id="restoreFormatDefaultsBtn" class="btn" data-lang-key="restoreFormatDefaults">Restore Format Defaults</button>
               <button id="purgeCustomFormatsBtn" class="btn" style="background: #dc2626; color: white;">Purge Custom Formats</button>
               <input id="importFile" type="file" accept="application/json" style="display:none">
             </div>
@@ -1599,6 +1600,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
   const prepInput = $('#prepInput'), cexInput = $('#cexInput'), rebInput = $('#rebInput'), poiInput = $('#poiInput');
   const spaceInput = $('#spaceInput');
   const exportBtn = $('#exportBtn'), importBtn = $('#importBtn'), importFile = $('#importFile');
+  const restoreFormatDefaultsBtn = $('#restoreFormatDefaultsBtn');
   const purgeCustomFormatsBtn = $('#purgeCustomFormatsBtn');
   
   // ---------- DOM Elements: Format Builder Modal ----------
@@ -1645,6 +1647,8 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
   let currentFormat = 'SIMSON';
   let allNotes = {}; // Separate from settings
   let mainLoopId = null; // Track animation frame for cleanup
+  let sessionRestorePending = false;
+  let lastSessionSave = 0;
 
   // ---------- Utilities ----------
   const $$ = (s,o=document)=>Array.from(o.querySelectorAll(s));
@@ -1663,6 +1667,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
       initSound: 'Initialize Sound', volume: 'Volume', lang: 'Lang',
       // Speaker Progress
       spkProgress: 'Speaker Progress', prev: 'Previous', next: 'Next', resetOrder: 'Reset Order',
+      restoreFormatDefaults: 'Restore Format Defaults',
       spkNote: 'Click = select • Double-click = toggle active • Drag = reorder',
       // Main Timer
       substantive: 'Substantive Speech', replyRebuttal: 'Reply/Rebuttal', grace: 'Grace',
@@ -1772,6 +1777,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
       initSound: '소리 초기화', volume: '볼륨', lang: '언어',
       // Speaker Progress
       spkProgress: '발표자 진행', prev: '이전', next: '다음', resetOrder: '순서 초기화',
+      restoreFormatDefaults: '포맷 기본값 복원',
       spkNote: '클릭 = 선택 • 더블 클릭 = 활성/비활성 • 드래그 = 순서 변경',
       // Main Timer
       substantive: '입론', replyRebuttal: '답변/반박', grace: '유예',
@@ -1895,7 +1901,9 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     // Update dynamic text
     updateButtonStates();
     renderSpeakerProgress(); // Re-render speaker names
+    refreshCurrentSpeakerLabels();
     loadSpeakerNotes(); // Re-load placeholder
+    syncOut(true);
   }
   
   function updateButtonStates() {
@@ -2950,6 +2958,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     setStatus(currentLang.statusRunning);
     updateButtonStates();
     startBtn.classList.add('running');
+    saveSession();
   }
   function pauseMain(fromUser=false){
     mainRunning=false;
@@ -2960,6 +2969,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     if(fromUser) setStatus(currentLang.statusPaused);
     updateButtonStates();
     startBtn.classList.remove('running');
+    saveSession();
   }
   function resetMain(){
     pauseMain(); inGrace=false; stopContinuous();
@@ -2967,6 +2977,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     updateMainDisplay(); setStatus(currentLang.statusIdle);
     applyBodyState(null); // <-- FIX: Reset body color
     syncOut();
+    saveSession();
   }
   function mainLoop(now){
     if(!mainRunning) return;
@@ -2999,6 +3010,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     }
     updateMainDisplay();
     if(++tick % 5 === 1) syncOut(); // Sync ~2x/sec
+    if(mainRunning && Date.now() - lastSessionSave > 400) saveSession();
     if(mainRunning) {
       mainLoopId = requestAnimationFrame(mainLoop);
     } else {
@@ -3014,6 +3026,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     applyBodyState('state-grace');
     // Play double bell
     ding({type: 'double'});
+    saveSession();
   }
   
   function updateMainDisplay(){
@@ -3136,6 +3149,310 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
   
   let cexTimer, rebTimer, prepTimer, poiTimer;
 
+  // ---------- Format settings overrides & session persistence ----------
+  const FORMAT_SETTINGS_KEY = 'debateFormatSettings';
+  const SESSION_KEY = 'debateSession';
+
+  function getSettingsFromInputs(){
+    const presetDefaults = PRESETS[currentFormat]?.settings || {};
+    return {
+      main: mainInput.value, first: firstInput.value, second: secondInput.value,
+      yellow: yellowInput.value, red: redInput.value, grace: graceInput.value,
+      prep: prepInput.value, cex: cexInput.value, reb: rebInput.value, poi: poiInput.value,
+      spacing: spaceInput.value,
+      roundPrep: presetDefaults.roundPrep || '0:00'
+    };
+  }
+
+  function applySettingsToInputs(settings){
+    if(!settings) return;
+    Object.entries(settings).forEach(([key, val])=>{
+      if(key === 'roundPrep') return;
+      const input = $(`#${key}Input`);
+      if(input) input.value = val;
+    });
+  }
+
+  function getFormatSettingsStore(){
+    try {
+      const raw = localStorage.getItem(FORMAT_SETTINGS_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch(e) {
+      console.warn('Failed to read format settings store:', e);
+      return {};
+    }
+  }
+
+  function saveFormatSettingsOverride(format, settings){
+    if(!format || format === 'CUSTOM') return;
+    const customFormat = getCustomFormat(format);
+    if(customFormat){
+      customFormat.settings = { ...settings };
+      const formats = getCustomFormats();
+      formats[format] = customFormat;
+      saveCustomFormats(formats);
+      return;
+    }
+    if(!PRESETS[format]) return;
+    const store = getFormatSettingsStore();
+    store[format] = { ...settings };
+    try {
+      localStorage.setItem(FORMAT_SETTINGS_KEY, JSON.stringify(store));
+    } catch(e) {
+      console.warn('Failed to save format settings override:', e);
+    }
+  }
+
+  function clearFormatSettingsOverride(format){
+    if(!format || format === 'CUSTOM') return;
+    const customFormat = getCustomFormat(format);
+    if(customFormat){
+      customFormat.settings = { ...(PRESETS[format]?.settings || customFormat.settings) };
+      const formats = getCustomFormats();
+      formats[format] = customFormat;
+      saveCustomFormats(formats);
+      return;
+    }
+    const store = getFormatSettingsStore();
+    delete store[format];
+    try {
+      localStorage.setItem(FORMAT_SETTINGS_KEY, JSON.stringify(store));
+    } catch(e) {
+      console.warn('Failed to clear format settings override:', e);
+    }
+  }
+
+  function getEffectiveSettings(format){
+    if(format === 'CUSTOM'){
+      try {
+        const custom = JSON.parse(localStorage.getItem('debateCustomPreset') || '{}');
+        const fromPreset = custom.settings || {};
+        const merged = { ...getSettingsFromInputs(), ...fromPreset };
+        merged.roundPrep = fromPreset.roundPrep || merged.roundPrep || '0:00';
+        return merged;
+      } catch(e) {
+        return getSettingsFromInputs();
+      }
+    }
+    const customFormat = getCustomFormat(format);
+    if(customFormat) {
+      const defaults = PRESETS[format]?.settings || {};
+      return { ...defaults, ...(customFormat.settings || {}) };
+    }
+    const defaults = PRESETS[format]?.settings || {};
+    const override = getFormatSettingsStore()[format];
+    return override ? { ...defaults, ...override } : { ...defaults };
+  }
+
+  function migrateLegacyGlobalSettings(format){
+    try {
+      const store = getFormatSettingsStore();
+      if(store[format]) return;
+      const legacy = localStorage.getItem('debateSettings');
+      if(!legacy) return;
+      const parsed = JSON.parse(legacy);
+      if(parsed && PRESETS[format]) {
+        const defaults = PRESETS[format].settings || {};
+        saveFormatSettingsOverride(format, { ...defaults, ...parsed, roundPrep: defaults.roundPrep });
+      }
+    } catch(e) {
+      console.warn('Legacy settings migration failed:', e);
+    }
+  }
+
+  function getPresetBase(format){
+    if(format === 'CUSTOM'){
+      try {
+        const custom = JSON.parse(localStorage.getItem('debateCustomPreset') || '{}');
+        return custom.base || [];
+      } catch(e) { return []; }
+    }
+    const customFormat = getCustomFormat(format);
+    if(customFormat && customFormat.base) return customFormat.base;
+    return (PRESETS[format]?.base || []).map(s => ({ ...s }));
+  }
+
+  function getBaseSpeakersForRebuild(format, usePresetOrder){
+    const presetBase = getPresetBase(format);
+    if(usePresetOrder || format !== currentFormat || speakers.length === 0) {
+      return presetBase.map(s => ({
+        role_en: s.role_en, role_ko: s.role_ko, side: s.side, initials: s.initials,
+        active: s.active !== undefined ? s.active : true,
+        isReply: s.isReply || s.role_en?.toLowerCase().includes('reply') || false
+      }));
+    }
+  const byRole = new Map();
+    speakers.filter(s => s.side !== 'prep').forEach(s => {
+      const key = `${s.role_en}::${s.initials}`;
+      byRole.set(key, {
+        role_en: s.role_en, role_ko: s.role_ko, side: s.side, initials: s.initials,
+        active: s.active !== undefined ? s.active : true,
+        isReply: s.isReply || s.role_en?.toLowerCase().includes('reply') || false
+      });
+    });
+    const ordered = [];
+    presetBase.forEach(p => {
+      const key = `${p.role_en}::${p.initials}`;
+      if(byRole.has(key)) ordered.push(byRole.get(key));
+      else ordered.push({
+        ...p,
+        active: p.active !== undefined ? p.active : true,
+        isReply: p.isReply || p.role_en?.toLowerCase().includes('reply') || false
+      });
+    });
+    return ordered.length ? ordered : presetBase;
+  }
+
+  function applyBellThresholdsForMode(){
+    if(mode === 'main'){
+      firstBell = parseTime(firstInput.value);
+      secondBell = parseTime(secondInput.value);
+      yellow = parseTime(yellowInput.value);
+      red = parseTime(redInput.value);
+      grace = parseTime(graceInput.value);
+    } else {
+      firstBell = 0; secondBell = 0; yellow = 0; red = 0; grace = parseTime(graceInput.value);
+    }
+  }
+
+  function refreshCurrentSpeakerLabels(){
+    const s = speakers[activeIdx];
+    if(!s) return;
+    const lang = langSelect ? (langSelect.value || 'en') : 'en';
+    const roleKey = `role_${lang}`;
+    mainTitle.textContent = s[roleKey] || s.role_en;
+    if(s.side === 'prep' && s.for) {
+      metaEl.textContent = `${currentLang.prepFor} ${s.for}`;
+    } else {
+      metaEl.textContent = s.initials || '';
+    }
+  }
+
+  function rebuildSpeakersSequence({ preserveProgress = false, usePresetOrder = false } = {}){
+    const settings = currentFormat === 'CUSTOM'
+      ? getSettingsFromInputs()
+      : getEffectiveSettings(currentFormat);
+    const base = getBaseSpeakersForRebuild(currentFormat, usePresetOrder);
+    const prevIdx = activeIdx;
+    const prevRemain = mainRemain;
+    const prevGrace = inGrace;
+    const prevGraceRemain = graceRemain;
+    const wasRunning = mainRunning;
+
+    speakers = buildSequence(base, settings);
+    if(currentFormat !== 'CUSTOM') {
+      saveFormatSettingsOverride(currentFormat, settings);
+    } else {
+      saveCustomPreset();
+    }
+
+    if(preserveProgress && prevIdx < speakers.length) {
+      activeIdx = prevIdx;
+      const s = speakers[activeIdx];
+      mode = (s.type === 'reply' || s.role_en.toLowerCase().includes('reply')) ? 'reply' : (s.side === 'prep' ? 'prep' : 'main');
+      mainTotal = s.time;
+      if(!prevGrace) {
+        mainRemain = Math.min(prevRemain, mainTotal);
+      }
+      inGrace = prevGrace;
+      graceRemain = prevGraceRemain;
+      if(wasRunning) pauseMain(true);
+      applyBellThresholdsForMode();
+      refreshCurrentSpeakerLabels();
+      renderSpeakerProgress();
+      updateMainDisplay();
+      syncOut(true);
+      saveSession();
+      return;
+    }
+    return settings;
+  }
+
+  function saveSession(){
+    if(sessionRestorePending) return;
+    try {
+      const payload = {
+        format: currentFormat,
+        activeIdx,
+        mainRemain,
+        mainTotal,
+        mainRunning,
+        inGrace,
+        graceRemain,
+        mode,
+        lastTickAt: Date.now()
+      };
+      localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+      lastSessionSave = payload.lastTickAt;
+    } catch(e) {
+      console.warn('Failed to save session:', e);
+    }
+  }
+
+  function restoreSession(){
+    sessionRestorePending = true;
+    try {
+      const raw = localStorage.getItem(SESSION_KEY);
+      if(!raw) return;
+      const session = JSON.parse(raw);
+      if(!session || session.format !== currentFormat) return;
+      if(!speakers.length || session.activeIdx < 0 || session.activeIdx >= speakers.length) return;
+
+      activeIdx = session.activeIdx;
+      mode = session.mode || 'main';
+      mainTotal = session.mainTotal || speakers[activeIdx].time;
+      mainRemain = session.mainRemain ?? mainTotal;
+      inGrace = !!session.inGrace;
+      graceRemain = session.graceRemain || 0;
+
+      if(session.mainRunning && session.lastTickAt) {
+        const elapsed = Date.now() - session.lastTickAt;
+        if(inGrace) {
+          graceRemain += elapsed;
+        } else {
+          mainRemain -= elapsed;
+          if(mainRemain <= 0) {
+            const overflow = -mainRemain;
+            mainRemain = 0;
+            inGrace = true;
+            graceRemain = overflow;
+          }
+        }
+      }
+
+      mainRunning = false;
+      pauseMain();
+      applyBellThresholdsForMode();
+      refreshCurrentSpeakerLabels();
+      renderSpeakerProgress();
+      loadSpeakerNotes();
+      updateMainDisplay();
+      if(inGrace) applyBodyState('state-grace');
+      else if(mainRemain <= red && mainRemain > 0 && mode === 'main') applyBodyState('state-bad');
+      else if(mainRemain <= yellow && mainRemain > red && mode === 'main') applyBodyState('state-warn');
+      else applyBodyState(null);
+      setStatus(currentLang.statusPaused);
+      updateButtonStates();
+      syncOut(true);
+    } catch(e) {
+      console.warn('Failed to restore session:', e);
+    } finally {
+      sessionRestorePending = false;
+      saveSession();
+    }
+  }
+
+  function onSettingsInputsChanged(){
+    saveState();
+    if(currentFormat === 'CUSTOM') {
+      saveCustomPreset();
+    } else {
+      saveFormatSettingsOverride(currentFormat, getSettingsFromInputs());
+    }
+    rebuildSpeakersSequence({ preserveProgress: true });
+    initQuickTimers();
+  }
+
   // ---------- Speaker Progress & State ----------
   function buildSequence(base, settings){
     const seq = [];
@@ -3248,6 +3565,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     loadSpeakerNotes(); // Load notes for this speaker
     // Force full sync to presenter window to ensure state is cleared
     syncOut(true);
+    saveSession();
   }
   
   function toggleSpeaker(idx){
@@ -3258,10 +3576,31 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
   
   nextBtn.onclick = ()=> selectSpeaker(activeIdx + 1, 'next');
   prevBtn.onclick = ()=> selectSpeaker(activeIdx - 1, 'prev');
-  resetOrder.onclick = ()=> loadFormat(currentFormat, true);
+  resetOrder.onclick = () => {
+    const settings = getEffectiveSettings(currentFormat);
+    speakers = buildSequence(getBaseSpeakersForRebuild(currentFormat, true), settings);
+    speakers.forEach(s => s.active = true);
+    initQuickTimers();
+    selectSpeaker(0);
+    saveSession();
+  };
+
+  if(restoreFormatDefaultsBtn) {
+    restoreFormatDefaultsBtn.onclick = () => {
+      if(currentFormat === 'CUSTOM') {
+        setStatus('Switch to a built-in format to restore factory timing defaults.');
+        return;
+      }
+      if(getCustomFormat(currentFormat)) {
+        setStatus('Re-import this format to reset its saved defaults.');
+        return;
+      }
+      loadFormat(currentFormat, true, true);
+    };
+  }
   
   // ---------- Settings & Presets ----------
-  function loadFormat(format, force=false){
+  function loadFormat(format, force=false, restoreDefaults=false){
     // Track previous format before switching
     const previousFormat = currentFormat;
     
@@ -3342,19 +3681,13 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     const customFormat = getCustomFormat(format);
     if(customFormat) {
       // Load custom format
-      const p = {
-        base: customFormat.base,
-        settings: customFormat.settings
-      };
-      
-      // Apply settings
-      Object.entries(p.settings).forEach(([key, val])=>{
-        const input = $(`#${key}Input`);
-        if(input) input.value = val;
-      });
+      const settings = restoreDefaults
+        ? { ...(customFormat.settings || {}) }
+        : getEffectiveSettings(format);
+      applySettingsToInputs(settings);
       
       // Build speaker sequence
-      speakers = buildSequence(p.base, p.settings);
+      speakers = buildSequence(customFormat.base, settings);
       speakers.forEach(s => s.active = true);
       
       // Re-init timers and UI
@@ -3367,22 +3700,27 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     // For built-in formats, load from PRESETS
     const p = PRESETS[format];
     if(!p) return;
-    
-    // Apply settings
-    Object.entries(p.settings).forEach(([key, val])=>{
-      const input = $(`#${key}Input`);
-      if(input) input.value = val;
-    });
+
+    if(restoreDefaults) {
+      clearFormatSettingsOverride(format);
+    } else {
+      migrateLegacyGlobalSettings(format);
+    }
+    const settings = restoreDefaults ? { ...p.settings } : getEffectiveSettings(format);
+    applySettingsToInputs(settings);
     
     // Build speaker sequence
-    // FIX: Force all speakers to be active on new preset load
-    speakers = buildSequence(p.base, p.settings);
-    speakers.forEach(s => s.active = true); // <-- HERE
+    speakers = buildSequence(p.base, settings);
+    speakers.forEach(s => s.active = true);
     
     // Re-init timers and UI
     initQuickTimers();
     selectSpeaker(0);
     saveState();
+    if(!restoreDefaults && !sessionRestorePending) {
+      saveFormatSettingsOverride(format, settings);
+    }
+    if(!sessionRestorePending) saveSession();
   }
   
   function updateFormatDisplay() {
@@ -3413,11 +3751,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
   }
   
   function saveState(){
-    const settings = {
-      main: mainInput.value, first: firstInput.value, second: secondInput.value,
-      yellow: yellowInput.value, red: redInput.value, grace: graceInput.value,
-      prep: prepInput.value, cex: cexInput.value, reb: rebInput.value, poi: poiInput.value, spacing: spaceInput.value
-    };
+    const settings = getSettingsFromInputs();
     try {
     localStorage.setItem('debateSettings', JSON.stringify(settings));
     localStorage.setItem('debateFormat', currentFormat);
@@ -3425,6 +3759,10 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
       console.warn('Failed to save state:', e);
     }
     
+  if(currentFormat !== 'CUSTOM' && PRESETS[currentFormat]) {
+    saveFormatSettingsOverride(currentFormat, settings);
+  }
+
     // If custom, save speaker order
     if(currentFormat === 'CUSTOM'){
       saveCustomPreset();
@@ -3436,23 +3774,15 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     try {
       fmt = localStorage.getItem('debateFormat') || 'SIMSON';
     formatSelect.value = fmt;
-    
-      const settingsStr = localStorage.getItem('debateSettings');
-      if(settingsStr){
-        const settings = JSON.parse(settingsStr);
-    if(settings){
-      Object.entries(settings).forEach(([key, val])=>{
-        const input = $(`#${key}Input`);
-        if(input) input.value = val;
-      });
-        }
-      }
+      migrateLegacyGlobalSettings(fmt);
     } catch(e) {
       console.warn('Failed to load state:', e);
     }
     
     // Load format (this will load custom preset if fmt is CUSTOM)
-    loadFormat(fmt);
+    sessionRestorePending = true;
+    loadFormat(fmt, true);
+    restoreSession();
     
     // Load language
     let lang = 'en';
@@ -3538,7 +3868,7 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
   }
   
   formatSelect.onchange = () => loadFormat(formatSelect.value, true);
-  $$('#settingsPanel input').forEach(el => el.onchange = saveState);
+  $$('#settingsPanel input').forEach(el => el.onchange = onSettingsInputsChanged);
   
   // ---------- Custom Format Management ----------
   // Store custom formats in localStorage with unique IDs
@@ -4619,20 +4949,26 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
   
   // Language button toggle
   langBtn.onclick = () => {
-    const currentLang = langSelect ? langSelect.value : 'en';
-    const newLang = currentLang === 'en' ? 'ko' : 'en';
+    const currentLangCode = langSelect ? langSelect.value : 'en';
+    const newLang = currentLangCode === 'en' ? 'ko' : 'en';
     if (langSelect) langSelect.value = newLang;
     setLanguage(newLang);
-    // Reload format to get correct language names for prep
-    loadFormat(currentFormat);
   };
   // Keep langSelect.onchange for compatibility if it still exists
   if (langSelect) {
     langSelect.onchange = () => {
       setLanguage(langSelect.value);
-      loadFormat(currentFormat);
     };
   }
+
+  window.addEventListener('beforeunload', (e) => {
+    saveSession();
+    if(mainRunning) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+  window.addEventListener('pagehide', () => saveSession());
   
   window.addEventListener('keydown', e => {
     // FIX: Don't run shortcuts if user is typing
@@ -4785,6 +5121,38 @@ const mirrorSpeakersBtn = $('#toggleMirrorSpeakers');
     // Expose sync function for manual updates
     window.syncTooltips = initTooltips;
   })();
+
+  window.__debateTest = {
+    selectSpeaker: (idx) => selectSpeaker(idx),
+    getActiveIdx: () => activeIdx,
+    getMainRemain: () => mainRemain,
+    isMainRunning: () => mainRunning,
+    setMainRemainMs: (ms) => {
+      mainRemain = ms;
+      if(speakers[activeIdx]) mainTotal = speakers[activeIdx].time;
+      updateMainDisplay();
+    },
+    setIdle: () => {
+      mainRunning = false;
+      pauseMain();
+      setStatus(currentLang.statusIdle);
+    },
+    saveSessionAsRunning: (elapsedMs) => {
+      mainRunning = true;
+      const payload = {
+        format: currentFormat,
+        activeIdx,
+        mainRemain,
+        mainTotal,
+        mainRunning: true,
+        inGrace,
+        graceRemain,
+        mode,
+        lastTickAt: Date.now() - elapsedMs
+      };
+      localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+    }
+  };
   
   init();
 })();
